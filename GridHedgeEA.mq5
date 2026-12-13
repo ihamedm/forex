@@ -4,10 +4,10 @@
 //+------------------------------------------------------------------+
 #property copyright "Hamed Movasaqpoor"
 #property link      "hamed.movasaqpoor@gmail.com"
-#property version   "6.24"
+#property version   "6.25"
 
 #include <Trade\Trade.mqh>
-const string EA_VERSION = "6.24";
+const string EA_VERSION = "6.25";
 
 //------------------------- CAMARILLA RANGE MODES -------------------------
 enum CamarillaRangeMode {
@@ -164,6 +164,13 @@ double   g_SessionCarryProfit = 0.0; // سود بسته‌شده‌ای که ش�
 ulong    g_AdoptedPositionIds[];
 ulong    g_AdoptedOrderTickets[];
 
+// --- زمان شروع شبکه فعلی (مرز زمانی برای محاسبه سود/زیان بسته‌شده) ---
+// این متغیر از v6.25 اضافه شده تا از نشت سود/زیان بسته‌شده‌ی شبکه‌های قبلی
+// (یا معاملات بسته‌شده با موبایل در زمان قطع برق) به شبکه جدید جلوگیری شود.
+datetime g_GridStartTime   = 0;     // زمان شروع شبکه جاری (مرجع محاسبه سود بسته‌شده)
+datetime g_LastDeinitReason = 0;     // دلیل آخرین OnDeinit (برای تشخیص ریستارت واقعی)
+int      g_LastDeinitReasonCode = 0;
+
 void SaveAdoptionFile();
 void LoadAdoptionFile();
 void ClearAdoption();
@@ -224,6 +231,7 @@ void SaveState()
    GlobalVariableSet(GVarName("g_AdoptionActive"), g_AdoptionActive ? 1.0 : 0.0);
    GlobalVariableSet(GVarName("g_AdoptionTime"), (double)g_AdoptionTime);
    GlobalVariableSet(GVarName("g_SessionCarryProfit"), g_SessionCarryProfit);
+   GlobalVariableSet(GVarName("g_GridStartTime"), (double)g_GridStartTime);
    SaveAdoptionFile();
    if(EnableDebugLog) Print("📌 EA state saved to GlobalVariables.");
   }
@@ -301,6 +309,8 @@ bool LoadState()
                     ? (datetime)GlobalVariableGet(GVarName("g_AdoptionTime")) : 0;
    g_SessionCarryProfit = GlobalVariableCheck(GVarName("g_SessionCarryProfit"))
                           ? GlobalVariableGet(GVarName("g_SessionCarryProfit")) : 0.0;
+   g_GridStartTime = GlobalVariableCheck(GVarName("g_GridStartTime"))
+                     ? (datetime)GlobalVariableGet(GVarName("g_GridStartTime")) : 0;
    LoadAdoptionFile();
 
    g_CurrentLot = NormalizeLotVolume(g_CurrentLot);
@@ -318,7 +328,7 @@ void ClearState()
    ClearAdoption();
 
    string prefix = "GridHedge~" + _Symbol + "~" + IntegerToString(MagicNumber) + "~";
-   string names[] = {"inited","g_GridInstance","g_ActiveMagic","isTradingActive","tradingDone","buyExpansionCount","sellExpansionCount","lastBuyPosCount","lastSellPosCount","lastBuyExpansionPrice","lastSellExpansionPrice","g_MaxBuyExpansions","g_MaxSellExpansions","g_ActualGridStep","g_CurrentLot","g_OrderCommentSeq","EnableCamarillaCheck","EnableCamarillaRangeCheck","g_CamarillaRange","TrailingActivation","EnableStartTimer","g_LastTimerTriggeredDate","g_SymmetricMode", "g_MinFloatingPL","g_MaxFloatingPL","g_FloatingExtremesInited","g_NextGridStartTime","g_EnableConsecutiveGrids","g_SessionStarted","g_SessionActive","g_SessionStartMagic","g_SessionStartTime","g_SessionGridCount","g_SessionClosedCount","g_AdoptionActive","g_AdoptionTime","g_SessionCarryProfit"};
+   string names[] = {"inited","g_GridInstance","g_ActiveMagic","isTradingActive","tradingDone","buyExpansionCount","sellExpansionCount","lastBuyPosCount","lastSellPosCount","lastBuyExpansionPrice","lastSellExpansionPrice","g_MaxBuyExpansions","g_MaxSellExpansions","g_ActualGridStep","g_CurrentLot","g_OrderCommentSeq","EnableCamarillaCheck","EnableCamarillaRangeCheck","g_CamarillaRange","TrailingActivation","EnableStartTimer","g_LastTimerTriggeredDate","g_SymmetricMode", "g_MinFloatingPL","g_MaxFloatingPL","g_FloatingExtremesInited","g_NextGridStartTime","g_EnableConsecutiveGrids","g_SessionStarted","g_SessionActive","g_SessionStartMagic","g_SessionStartTime","g_SessionGridCount","g_SessionClosedCount","g_AdoptionActive","g_AdoptionTime","g_SessionCarryProfit","g_GridStartTime"};
    for(int i=0;i<ArraySize(names);i++) GlobalVariableDel(prefix + names[i]);
    if(EnableDebugLog) Print("📌 Cleared persisted EA state.");
   }
@@ -843,6 +853,22 @@ void SyncPositionProtectionToOpenPrice(ulong positionTicket)
 //+------------------------------------------------------------------+
 int OnInit()
   {
+   // v6.25 (باگ ۳): تشخیص ریستارت واقعی (قطع برق/بستن ترمینال) از تغییر تایم‌فریم
+   // اگر آخرین Deinit با دلیل "بستن ترمینال/چارت/حذف EA/تغییر اکانت" بوده،
+   // این یک ریستارت واقعی است و پذیرش خودکار معاملات نباید فعال شود.
+   // تغییر تایم‌فریم، قالب یا کامپایل مجدد نباید حالت را ریست کنند.
+   bool realRestart = false;
+   if(GlobalVariableCheck(GVarName("g_LastDeinitReasonCode")))
+     {
+      int lastReason = (int)GlobalVariableGet(GVarName("g_LastDeinitReasonCode"));
+      // REASON_CHARTCLOSE=2, REASON_REMOVE=5, REASON_ACCOUNT=6, REASON_CLOSE=9
+      if(lastReason == 2 || lastReason == 5 || lastReason == 6 || lastReason == 9)
+         realRestart = true;
+      // پاک‌سازی پس از خواندن (تا دفعه بعد به اشتباه ریستارت تشخیص ندهد)
+      GlobalVariableDel(GVarName("g_LastDeinitReasonCode"));
+      GlobalVariableDel(GVarName("g_LastDeinitReason"));
+     }
+
    // تلاش برای بارگذاری وضعیت قبلی (مثلاً پس از تغییر تایم‌فریم)
    bool stateLoaded = LoadState();
    if(stateLoaded)
@@ -863,6 +889,7 @@ int OnInit()
       g_ActualGridStep    = GridStep_Points * _Point;
       g_GridInstance      = 0;
       g_ActiveMagic       = MagicNumber + g_GridInstance;
+      g_GridStartTime     = 0;   // v6.25: شروع تازه، بدون مرز زمانی
 
       // هماهنگ‌سازی حجم اولیه با FixedLot ورودی
       g_CurrentLot = NormalizeLotVolume(FixedLot);
@@ -889,11 +916,39 @@ int OnInit()
       CreateLotButtons();
        CreateStartButton();         // «شروع شبکه»
        CreateAdoptButton();         // «پذیرش معاملات»
+       CreateResetStateButton();    // v6.25 (باگ ۳): «ریست کامل»
        CreateConsecutiveGridsButton(); // دکمه فعال/غیرفعال شبکه‌های متوالی
 
       bool gridExists = AnyGridExists();
-      if(gridExists && !tradingDone)
+
+      // v6.25 (باگ ۳ و ۴): منطق پذیرش خودکار فقط در تغییر تایم‌فریم (نه ریستارت واقعی)
+      // و فقط وقتی پوزیشن/سفارش مدیریت‌شده وجود دارد، فعال می‌شود.
+      if(realRestart)
+        {
+         // ریستارت واقعی: هیچ پذیرش خودکاری انجام نمی‌شود.
+         // کاربر باید خودش تصمیم بگیرد: یا «پذیرش معاملات» بزند یا «ریست کامل».
+         isTradingActive = false;
+         tradingDone     = false;
+         // g_GridStartTime را به اکنون ست کن تا هیچ سود/زیان بسته‌شده‌ی قدیمی
+         // (مثلاً معاملات بسته‌شده با موبایل در زمان قطع برق) وارد محاسبه نشود.
+         // این کار تضمین می‌کند که حتی اگر کاربر «پذیرش معاملات» بزند، فقط معاملات
+         // باز فعلی پذیرفته می‌شوند و سود/زیان بسته‌شده‌ی قبلی لحاظ نمی‌گردد.
+         g_GridStartTime = TimeCurrent();
+         if(gridExists)
+           {
+            Print("🔄 ریستارت واقعی تشخیص داده شد. معاملات باز روی نماد پیدا شد ولی به‌طور خودکار پذیرفته نشدند.");
+            Print("👉 برای ادامه، دکمه «پذیرش معاملات» را بزنید؛ در غیر این صورت «ریست کامل» را بزنید.");
+           }
+         else
+           {
+            // v6.25 (باگ ۴): وقتی پوزیشنی نیست، هیچ چیزی ریستور نشود تا کاربر شبکه جدید خودش دستی بسازد.
+            Print("🔄 ریستارت واقعی تشخیص داده شد. هیچ پوزیشن/سفارشی روی نماد نیست. منتظر کلیک روی دکمه «شروع شبکه»...");
+           }
+         SaveState();
+        }
+      else if(gridExists && !tradingDone)
       {
+        // تغییر تایم‌فریم/قالب: مانند نسخه قبل، شبکه فعال قبلی ادامه می‌یابد.
         isTradingActive = true;
         Print("🔁 شبکه فعال قبلی پیدا شد؛ موتور گسترش دوباره فعال شد.");
       }
@@ -914,6 +969,7 @@ int OnInit()
 
    // مسیر تستر
    isTradingActive = true;
+   g_GridStartTime = TimeCurrent();   // v6.25: مرز زمانی برای تستر
    MqlDateTime dt;
    TimeToStruct(TimeCurrent(), dt);
    if(dt.hour < TesterStartHour)
@@ -943,8 +999,14 @@ void OnDeinit(const int reason)
    // قبل از پاک‌سازی رابط، وضعیت را ذخیره کن تا تغییر تایم‌فریم باعث ریست تنظیمات نشود
    SaveState();
 
+   // v6.25 (باگ ۳): ثبت دلیل و زمان آخرین Deinit برای تشخیص ریستارت واقعی
+   // (برخلاف تغییر تایم‌فریم/پارامتر که نباید حالت پذیرش خودکار را غیرفعال کند)
+   GlobalVariableSet(GVarName("g_LastDeinitReasonCode"), (double)reason);
+   GlobalVariableSet(GVarName("g_LastDeinitReason"), (double)TimeCurrent());
+
    ObjectDelete(0, "BtnStartGrid");
    ObjectDelete(0, "BtnAdoptTrades");
+   ObjectDelete(0, "BtnResetState");
    ObjectDelete(0, "BtnCloseProfitable");
    ObjectDelete(0, "BtnCloseAllGrid");
    ObjectsDeleteAll(0, "BtnBuyExp");
@@ -1220,6 +1282,7 @@ void OnChartEvent(const int id, const long &lparam, const double &dparam, const 
 
    if(sparam == "BtnStartGrid")        { ObjectSetInteger(0, sparam, OBJPROP_STATE, false); StartGridByButton(); return; }
    if(sparam == "BtnAdoptTrades")      { ObjectSetInteger(0, sparam, OBJPROP_STATE, false); AdoptOpenTrades(); return; }
+   if(sparam == "BtnResetState")       { ObjectSetInteger(0, sparam, OBJPROP_STATE, false); ResetAllState(); return; }
    if(sparam == "BtnCloseProfitable")  { CloseProfitableGrid(); return; }
    if(sparam == "BtnCloseAllGrid")     { CloseAllGrid();        return; }
    if(sparam == "BtnToggleConsecutive") { ToggleConsecutiveGrids(); return; }
@@ -1624,6 +1687,9 @@ void AdoptOpenTrades()
 
    g_AdoptionActive = true;
    g_AdoptionTime = TimeCurrent();
+   // v6.25 (باگ ۱): مرز زمانی محاسبه سود/زیان بسته‌شده = زمان پذیرش.
+   // معاملات بسته‌شده قبل از این لحظه (مثلاً با موبایل در زمان قطع برق) در محاسبه شبکه فعلی لحاظ نشوند.
+   g_GridStartTime = g_AdoptionTime;
    ArrayResize(g_AdoptedPositionIds, 0);
    ArrayResize(g_AdoptedOrderTickets, 0);
    for(int i = 0; i < ArraySize(posIds); i++)
@@ -1679,14 +1745,41 @@ void StartGridByButton(bool continueSession = false)
       Print("⚠️ شبکه در حال حاضر فعال است. ابتدا آن را ببندید.");
       return;
      }
+
+   // v6.25 (باگ ۵): سود carry شده‌ی پذیرش قبلی را قبل از ClearAdoption/BeginConsecutiveSession
+   // ذخیره می‌کنیم تا در شروع دستی (که BeginConsecutiveSession، g_SessionCarryProfit را صفر می‌کند)
+   // از دست نرود.
+   double savedCarryProfit = 0.0;
    if(g_AdoptionActive && g_SessionStarted)
-      g_SessionCarryProfit += CalculateAdoptionOutsideOpenProfit() + CalculateAdoptionOutsideClosedProfit();
+     {
+      savedCarryProfit = CalculateAdoptionOutsideOpenProfit() + CalculateAdoptionOutsideClosedProfit();
+      g_SessionCarryProfit += savedCarryProfit;
+     }
    ClearAdoption();
    Print("▶ ایجاد شبکه جدید...");
 
    // شروع دستی همیشه زنجیره تازه‌ای می‌سازد؛ شروع خودکار زنجیره را ادامه می‌دهد
    if(!continueSession || !g_SessionActive)
       BeginConsecutiveSession();
+   // v6.25 (باگ ۵): در شروع دستی، چون BeginConsecutiveSession صفر کرده، carry profit را برگردان
+   if(!continueSession && savedCarryProfit != 0.0)
+      g_SessionCarryProfit = savedCarryProfit;
+
+   // v6.25 (باگ ۲): در شروع دستی، Magic جدید برای شبکه جدید تخصیص داده شود.
+   // این کار از تداخل سود/زیان بسته‌شده‌ی شبکه قبلی (با همان Magic) با شبکه جدید جلوگیری می‌کند.
+   // در حالت continueSession=true (شبکه متوالی خودکار) Magic قبلاً در CheckTotalProfitLoss
+   // یا ScheduleNextGrid افزایش یافته است، پس نباید دوباره افزایش یابد.
+   if(!continueSession)
+     {
+      g_GridInstance++;
+      g_ActiveMagic = MagicNumber + g_GridInstance;
+     }
+
+   // v6.25 (باگ ۱): مرز زمانی محاسبه سود/زیان بسته‌شده = زمان شروع شبکه فعلی.
+   // این تضمین می‌کند که معاملات بسته‌شده قبل از این لحظه (مثلاً با موبایل در زمان قطع برق)
+   // در محاسبه سود کل شبکه جدید لحاظ نشوند.
+   g_GridStartTime = TimeCurrent();
+
    g_SessionGridCount++;
 
    // تشخیص حالت
@@ -3236,6 +3329,83 @@ void FinalizeGrid()
   }
 
 //+------------------------------------------------------------------+
+//| v6.25 (باگ ۳): ریست کامل - بستن همه معاملات و پاک‌سازی کامل state |
+//| این تابع مانند روز اول، EA را به حالت اولیه برمی‌گرداند تا کاربر    |
+//| بتواند شبکه جدید را از صفر شروع کند، بدون اینکه سود/زیان بسته‌شده‌ی  |
+//| قبلی (مثلاً معاملات بسته‌شده با موبایل در زمان قطع برق) تأثیری داشته باشد.
+//+------------------------------------------------------------------+
+void ResetAllState()
+  {
+   Print("🔴 ریست کامل آغاز شد؛ بستن همه معاملات و پاک‌سازی state...");
+
+   // ۱) بستن همه پوزیشن‌ها و سفارش‌های مدیریت‌شده
+   CloseAll();
+
+   // ۲) پاک‌سازی state ذخیره‌شده (GlobalVariables) و فایل پذیرش
+   ClearState();
+   ClearAdoption();
+
+   // ۳) بازگشت به حالت اولیه (مانند اولین اجرا)
+   g_GridInstance      = 0;
+   g_ActiveMagic       = MagicNumber + g_GridInstance;
+   g_GridStartTime     = TimeCurrent();   // مرز زمانی تازه
+   g_SessionStarted    = false;
+   g_SessionActive     = false;
+   g_SessionStartMagic = 0;
+   g_SessionStartTime  = 0;
+   g_SessionGridCount  = 0;
+   g_SessionClosedCount= 0;
+   g_SessionCarryProfit= 0.0;
+   g_NextGridStartTime = 0;
+   g_LastTimerTriggeredDate = 0;
+   g_OrderCommentSeq   = 0;
+   g_GridID            = "شبکه 1";
+
+   buyExpansionCount   = 0;
+   sellExpansionCount  = 0;
+   lastBuyPosCount     = 0;
+   lastSellPosCount    = 0;
+   lastBuyExpansionPrice  = 0;
+   lastSellExpansionPrice = 0;
+
+   g_MaxBuyExpansions  = InitialMaxBuyExpansions;
+   g_MaxSellExpansions = InitialMaxSellExpansions;
+   g_ActualGridStep    = GridStep_Points * _Point;
+   g_CurrentLot        = NormalizeLotVolume(FixedLot);
+   g_EnableCamarillaCheck = EnableCamarillaCheck;
+   g_EnableCamarillaRangeCheck = EnableCamarillaRangeCheck;
+   g_CamarillaRange    = CamarillaRange;
+   g_TrailingActivation = TrailingActivation;
+   g_EnableConsecutiveGrids = EnableConsecutiveGrids;
+   g_SymmetricMode     = false;
+   g_GridDirection     = -1;
+
+   // ۴) ریست شمارنده‌های تریلینگ و سود شناور
+   ResetTrailingState();
+   g_MinFloatingPL        = 0.0;
+   g_MaxFloatingPL        = 0.0;
+   g_FloatingExtremesInited = false;
+
+   // ۵) خاموش کردن موتور معاملات
+   isTradingActive = false;
+   tradingDone     = false;
+
+   // ۶) پاک‌سازی نشانگر ریستارت واقعی (تا در OnInit بعدی اشتباه نشود)
+   GlobalVariableDel(GVarName("g_LastDeinitReasonCode"));
+   GlobalVariableDel(GVarName("g_LastDeinitReason"));
+
+   // ۷) ذخیره state تازه
+   SaveState();
+
+   UpdateExpansionLabels();
+   UpdateLotLabel();
+   UpdateChartComment();
+
+   Print("✅ ریست کامل انجام شد. EA به حالت اولیه بازگشت. Magic جدید آماده‌ی شروع شبکه: ", g_ActiveMagic);
+   Print("👉 اکنون دکمه «شروع شبکه» را بزنید تا شبکه‌ی کاملاً جدید شروع شود.");
+  }
+
+//+------------------------------------------------------------------+
 double CalculateTotalProfit()
   {
    double totalProfit = 0.0;
@@ -3250,10 +3420,23 @@ double CalculateTotalProfit()
   }
 
 //+------------------------------------------------------------------+
+//| محاسبه سود/زیان بسته‌شده‌ی شبکه فعلی                              |
+//| v6.25: مرز زمانی g_GridStartTime اعمال شد تا دیل‌های قدیمی       |
+//| (مثلاً معاملات بسته‌شده با موبایل در زمان قطع برق) به شبکه جدید    |
+//| نشت نکنند. در حالت پذیرش، g_AdoptionTime به‌عنوان مرجع زمانی استفاده می‌شود.
+//+------------------------------------------------------------------+
 double CalculateClosedGridProfit()
   {
    double closedProfit = 0.0;
-   datetime from = (g_AdoptionActive && g_AdoptionTime > 0) ? g_AdoptionTime : 0;
+   // مرز زمانی: بزرگ‌ترین مقدار بین شروع شبکه فعلی و زمان پذیرش (اگر فعال باشد)
+   datetime from = 0;
+   if(g_AdoptionActive && g_AdoptionTime > 0)
+      from = g_AdoptionTime;
+   if(g_GridStartTime > from)
+      from = g_GridStartTime;
+   if(from <= 0)
+      from = 0;   // اگر هیچ مرزی تعیین نشده، کل تاریخچه اسکن شود (حالت عادی/تستر)
+
    if(!HistorySelect(from, TimeCurrent()))
       return 0.0;
 
@@ -3264,8 +3447,13 @@ double CalculateClosedGridProfit()
       if(dealTicket == 0) continue;
       if(HistoryDealGetString(dealTicket, DEAL_SYMBOL) != _Symbol) continue;
       if(!IsClosingDeal(dealTicket)) continue;
-      if(g_AdoptionActive &&
-         (datetime)HistoryDealGetInteger(dealTicket, DEAL_TIME) < g_AdoptionTime)
+
+      datetime dealTime = (datetime)HistoryDealGetInteger(dealTicket, DEAL_TIME);
+
+      // فیلتر زمانی اصلی (v6.25): دیل‌های قبل از شروع شبکه فعلی نادیده گرفته شوند
+      if(g_GridStartTime > 0 && dealTime < g_GridStartTime)
+         continue;
+      if(g_AdoptionActive && dealTime < g_AdoptionTime)
          continue;
 
       long magic = HistoryDealGetInteger(dealTicket, DEAL_MAGIC);
@@ -3755,6 +3943,14 @@ void CreateStartButton()
 void CreateAdoptButton()
   {
    CreateButton("BtnAdoptTrades", "پذیرش معاملات", 544, 33, 100, 24, clrWhite, clrDarkSlateBlue, 8);
+  }
+
+//+------------------------------------------------------------------+
+//| v6.25: دکمه «ریست کامل» - بستن همه معاملات و پاک‌سازی state     |
+//+------------------------------------------------------------------+
+void CreateResetStateButton()
+  {
+   CreateButton("BtnResetState", "ریست کامل", 648, 33, 76, 24, clrWhite, clrMaroon, 8);
   }
 
 //+------------------------------------------------------------------+
