@@ -4,10 +4,10 @@
 //+------------------------------------------------------------------+
 #property copyright "Hamed Movasaqpoor"
 #property link      "hamed.movasaqpoor@gmail.com"
-#property version   "6.25"
+#property version   "6.26"
 
 #include <Trade\Trade.mqh>
-const string EA_VERSION = "6.25";
+const string EA_VERSION = "6.26";
 
 //------------------------- CAMARILLA RANGE MODES -------------------------
 enum CamarillaRangeMode {
@@ -983,10 +983,16 @@ int OnInit()
    return INIT_SUCCEEDED;
   }
 //+------------------------------------------------------------------+
-//| OnTimer: فقط به‌روزرسانی باکس اطلاعات                            |
+//| OnTimer: به‌روزرسانی باکس اطلاعات + چک سود/ضرر کل (هر ثانیه)     |
 //+------------------------------------------------------------------+
 void OnTimer()
   {
+   // v6.26: بررسی شرط سود/ضرر کل هر ثانیه — پشتیبان برای زمان‌هایی که
+   // تیک جدید نمی‌آید (بازار کم‌تحرک) یا سود بین دو تیک لحظه‌ای به حد می‌رسد
+   // و برمی‌گردد. اگر شبکه فعال باشد و به حد رسیده باشد، همان لحظه بسته می‌شود.
+   if(isTradingActive && !tradingDone)
+      CheckTotalProfitLoss();
+
    UpdateChartComment();
   }
 
@@ -1071,14 +1077,33 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
       SaveAdoptionFile();
      }
 
+   // آیا این دیل متعلق به شبکه فعلی است؟ (Magic فعال یا پذیرش‌شده)
+   bool ours = (magic == g_ActiveMagic) || adoptedOrder ||
+               (g_AdoptionActive && IdInList(g_AdoptedPositionIds, positionId));
+
+   // v6.26: لحظه‌ی بسته شدن یک پوزیشن (TP/SL فردی یا خروج) — سودِ بسته‌شده
+   // همین حالا بالا رفته است؛ بلافاصله شرط سود/ضرر کل را بررسی کن.
+   if(entry == DEAL_ENTRY_OUT || entry == DEAL_ENTRY_INOUT || entry == DEAL_ENTRY_OUT_BY)
+     {
+      if(ours)
+         CheckTotalProfitLoss();
+      return;
+     }
+
    if(entry != DEAL_ENTRY_IN)
       return;
-   if(magic != g_ActiveMagic && !adoptedOrder &&
-      !(g_AdoptionActive && IdInList(g_AdoptedPositionIds, positionId)))
+   if(!ours)
       return;
 
    if(positionId > 0)
       SyncPositionProtectionToOpenPrice(positionId);
+
+   // v6.26: لحظه‌ی پر شدن یک سفارش و تبدیل آن به پوزیشن — این لحظه معمولاً
+   // اوج سود شناور است (قیمت با مومنتوم حرکت کرده). اگر همین تعداد کم پوزیشن
+   // به حد سود کل رسیده باشد، همان لحظه شبکه بسته شود؛ نه اینکه صبر کنیم
+   // شبکه به‌طور کامل چیده شود و بعد شرط را بررسی کنیم (در آن صورت معمولاً
+   // سود از دست می‌رود).
+   CheckTotalProfitLoss();
   }
 
 //+------------------------------------------------------------------+
@@ -1131,6 +1156,15 @@ void OnTick()
       return;
      }
 
+   // v6.26: بررسی فوری شرط سود/ضرر کل در ابتدای بخش فعال تیک — قبل از هرگونه
+   // گسترش شبکه یا ثبت سفارش جدید. اگر همین چند پوزیشنِ پرشده (حتی وقتی شبکه
+   // هنوز کامل چیده نشده) به حد سود/ضرر کلی رسیده باشد، شبکه همان لحظه بسته
+   // می‌شود و بقیه سفارش‌های معلق لغو می‌شوند؛ نه اینکه منتظر بمانیم تا شبکه
+   // به‌طور کامل پیاده شود و بعد شرط را بررسی کنیم.
+   CheckTotalProfitLoss();
+   if(!isTradingActive || tradingDone)
+      return;   // شبکه در همین تیک بسته شد؛ ادامه نده
+
    // گسترش شبکه بر اساس روش انتخاب‌شده
    if(ExpansionMethod == 0)
      {
@@ -1169,12 +1203,13 @@ void OnTick()
 
 
 
-  if(CheckStartTimer())
-      return;
+ if(CheckStartTimer())
+    return;
 
-   CheckTotalProfitLoss();
-   
-   if(UseBasketTrailing)
+ // v6.26: چک سود/ضرر کل به ابتدای بخش فعال تیک منتقل شد (قبل از گسترش شبکه).
+ // در اینجا دوباره فراخوانی نمی‌شود تا دوباره پردازش و بستن تکراری رخ ندهد.
+
+ if(UseBasketTrailing)
       CheckBasketTrailingStop();
 
 }
@@ -2690,6 +2725,12 @@ double GetTotalGridProfit()
 //+------------------------------------------------------------------+
 void CheckTotalProfitLoss()
   {
+   // v6.26: این تابع حالا از چند مسیر فراخوانی می‌شود (OnTick، OnTradeTransaction،
+   // OnTimer و RefreshPlacementProgress). اگر شبکه فعال نیست یا همین حالا بسته شده،
+   // دوباره پردازش نکن تا Magic دوباره افزایش نیابد و شبکه دوباره بسته نشود.
+   if(!isTradingActive || tradingDone)
+      return;
+
    // --- دریافت سود باز، بسته و تعداد پوزیشن‌های باز ---
    double openProfit = 0.0;
    int posCount = 0;
